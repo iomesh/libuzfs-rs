@@ -54,7 +54,7 @@ pub async fn get_uzfs_stats() -> UzfsStats {
     stats
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct InodeAttr {
     pub gen: u64,
     pub blksize: u32,
@@ -338,6 +338,7 @@ impl Dataset {
         gen: u64,
         is_data_inode: bool,
     ) -> Result<InodeHandle> {
+        let _guard = self.metrics.record(RequestMethod::GetInodeHandle, 0);
         let mut arg = LibuzfsInodeHandleGetArgs {
             dhp: self.dhp,
             ino,
@@ -362,6 +363,7 @@ impl Dataset {
 
     // Do not access inode_hanlde after this function returns
     pub async fn release_inode_handle(&self, ino_hdl: &mut InodeHandle) {
+        let _guard = self.metrics.record(RequestMethod::ReleaseInodeHandle, 0);
         CoroutineFuture::new(libuzfs_inode_handle_rele_c, ino_hdl.ihp as usize).await;
         ino_hdl.ihp = null_mut();
     }
@@ -381,6 +383,7 @@ impl Dataset {
     }
 
     pub async fn zap_list(&self, zap_obj: u64, limit: usize) -> Result<Vec<(String, Vec<u8>)>> {
+        let _guard = self.metrics.record(RequestMethod::ZapList, 0);
         let mut arg = LibuzfsZapListArg {
             dhp: self.dhp,
             obj: zap_obj,
@@ -402,6 +405,7 @@ impl Dataset {
     }
 
     pub async fn zap_add<P: CStrArgument>(&self, obj: u64, name: P, value: &[u8]) -> Result<u64> {
+        let _guard = self.metrics.record(RequestMethod::ZapAdd, value.len());
         let cname = name.into_cstr();
         let mut arg = LibuzfsZapUpdateArg {
             dhp: self.dhp,
@@ -433,6 +437,7 @@ impl Dataset {
         name: P,
         value: &[u8],
     ) -> Result<u64> {
+        let _guard = self.metrics.record(RequestMethod::ZapUpdate, value.len());
         let cname = name.into_cstr();
         let mut arg = LibuzfsZapUpdateArg {
             dhp: self.dhp,
@@ -457,6 +462,7 @@ impl Dataset {
     }
 
     pub async fn zap_remove<P: CStrArgument>(&self, obj: u64, name: P) -> Result<u64> {
+        let _guard = self.metrics.record(RequestMethod::ZapRemove, 0);
         let cname = name.into_cstr();
         let mut arg = LibuzfsZapRemoveArg {
             dhp: self.dhp,
@@ -472,6 +478,27 @@ impl Dataset {
 
         if arg.err == 0 {
             Ok(arg.txg)
+        } else {
+            Err(io::Error::from_raw_os_error(arg.err))
+        }
+    }
+
+    pub async fn zap_compact(&self, obj: u64, max_free: u32) -> Result<bool> {
+        let _guard = self.metrics.record(RequestMethod::ZapCompact, 0);
+        let mut arg = LibuzfsZapCompactArg {
+            dhp: self.dhp,
+            obj,
+            max_free,
+            err: 0,
+            done: false,
+        };
+
+        let arg_usize = &mut arg as *mut LibuzfsZapCompactArg as usize;
+
+        CoroutineFuture::new(libuzfs_zap_compact_c, arg_usize).await;
+
+        if arg.err == 0 {
+            Ok(arg.done)
         } else {
             Err(io::Error::from_raw_os_error(arg.err))
         }
@@ -1098,6 +1125,11 @@ impl Dataset {
         size: u32,
     ) -> Result<(Vec<UzfsDentry>, bool)> {
         let _guard = self.metrics.record(RequestMethod::IterateDentry, 0);
+
+        if whence == 0 {
+            while let Ok(false) = self.zap_compact(ino_hdl.ino, 64).await {}
+        }
+
         let mut arg = LibuzfsIterateDentryArg {
             dihp: ino_hdl.ihp,
             whence,
