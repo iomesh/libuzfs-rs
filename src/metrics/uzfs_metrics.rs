@@ -29,6 +29,13 @@ pub enum RequestMethod {
     LookupDentry,
     IterateDentry,
     WaitSynced,
+    GetInodeHandle,
+    ReleaseInodeHandle,
+    ZapAdd,
+    ZapUpdate,
+    ZapRemove,
+    ZapList,
+    ZapCompact,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
