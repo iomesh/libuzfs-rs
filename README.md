@@ -45,6 +45,20 @@ uzfs-bench is a bench for data read and write
 
 `dev_name` can also be file path
 
+### Local development devices and multihost protection
+
+Block devices positively identified by Linux `LOOP_GET_STATUS64`, including a
+loop device behind a supported device-mapper stack, do not establish multihost
+protection. They have no multihost claim record, heartbeat, or failure-triggered
+self-abort. This exception keeps file-backed local development self-contained;
+other block devices retain the SCSI multihost path, and real query errors are
+not treated as permission to skip protection.
+
+A loop device does not prove that its backing file is on a nonshared filesystem.
+Do not rely on multihost protection to coordinate access to a shared backing file
+through loop devices. Enforce any required writer isolation and I/O fencing
+separately. Ordinary-file behavior and the test-only file protection are unchanged.
+
 ### libuzfs-rs Components
 
 #### Dataset
