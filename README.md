@@ -47,17 +47,32 @@ uzfs-bench is a bench for data read and write
 
 ### Local development devices and multihost protection
 
-Block devices positively identified by Linux `LOOP_GET_STATUS64`, including a
-loop device behind a supported device-mapper stack, do not establish multihost
-protection. They have no multihost claim record, heartbeat, or failure-triggered
-self-abort. This exception keeps file-backed local development self-contained;
-other block devices retain the SCSI multihost path, and real query errors are
-not treated as permission to skip protection.
+The `local-loop-no-multihost` Cargo feature is disabled by default. Without it,
+block devices use the existing SCSI multihost path; no loop detection or loop
+exception runs. This differs from the earlier unconditional loop exception.
+
+For isolated local tests, explicitly enable the feature:
+
+```sh
+cargo build --all --features local-loop-no-multihost
+cargo test --lib --features local-loop-no-multihost
+```
+
+With the feature enabled, block devices positively identified by Linux
+`LOOP_GET_STATUS64`, including a loop device behind a supported device-mapper
+stack, do not establish multihost protection. They have no multihost claim record,
+heartbeat, or failure-triggered self-abort. Other block devices retain the SCSI
+multihost path, and real query errors do not permit skipping protection.
+Ordinary-file behavior and the test-only file protection are unchanged.
+
+Cargo features can be unified across dependencies. A release profile does not
+automatically disable this feature. Keep activation explicit in local test
+features or build commands; do not enable it by default in SFS's shared workspace
+dependency or couple it to Selvedge features.
 
 A loop device does not prove that its backing file is on a nonshared filesystem.
-Do not rely on multihost protection to coordinate access to a shared backing file
-through loop devices. Enforce any required writer isolation and I/O fencing
-separately. Ordinary-file behavior and the test-only file protection are unchanged.
+Enabling the feature does not make shared backing files safe: enforce any required
+writer isolation and I/O fencing separately.
 
 ### libuzfs-rs Components
 

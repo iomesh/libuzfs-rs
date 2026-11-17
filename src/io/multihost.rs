@@ -1,9 +1,11 @@
 use std::{
     io::{Error, ErrorKind, Result},
-    os::{fd::AsRawFd, unix::fs::FileTypeExt},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+#[cfg(any(test, feature = "local-loop-no-multihost"))]
+use std::os::{fd::AsRawFd, unix::fs::FileTypeExt};
 
 #[cfg(test)]
 use std::{
@@ -222,6 +224,7 @@ enum MultihostDevice {
     File(TestFileDevice),
 }
 
+#[cfg(feature = "local-loop-no-multihost")]
 fn loop_query_error(error: Error) -> Result<bool> {
     match error.raw_os_error() {
         Some(libc::ENOTTY | libc::EINVAL) => Ok(false),
@@ -229,6 +232,7 @@ fn loop_query_error(error: Error) -> Result<bool> {
     }
 }
 
+#[cfg(feature = "local-loop-no-multihost")]
 async fn is_loop_backed(path: &str) -> Result<bool> {
     let file = tokio::fs::OpenOptions::new()
         .read(true)
@@ -261,9 +265,10 @@ async fn is_loop_backed(path: &str) -> Result<bool> {
 
 impl MultihostDevice {
     async fn new(path: &str) -> Result<Option<Self>> {
-        // A positive loop query selects the local-development exception. Keep
-        // this before the test-only regular-file fallback: no record or writer
-        // must be created for a loop-backed block device in either build mode.
+        // With this feature enabled, a positive loop query selects the local
+        // development exception before the test-only regular-file fallback.
+        // Neither production nor test builds create a record or writer then.
+        #[cfg(feature = "local-loop-no-multihost")]
         if is_loop_backed(path).await? {
             return Ok(None);
         }
@@ -540,6 +545,7 @@ mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
 
+    #[cfg(feature = "local-loop-no-multihost")]
     #[test]
     fn local_loop_query_error_classification() {
         assert_eq!(std::mem::size_of::<super::super::aio::loop_info64>(), 232);
@@ -571,6 +577,7 @@ mod tests {
             .set_len(RECORD_OFFSET + RECORD_SIZE as u64)
             .unwrap();
         let path = file.path().to_str().unwrap();
+        #[cfg(feature = "local-loop-no-multihost")]
         assert!(!is_loop_backed(path).await.unwrap());
         assert!(matches!(
             MultihostDevice::new(path).await.unwrap(),
@@ -616,6 +623,7 @@ mod tests {
         path
     }
 
+    #[cfg(feature = "local-loop-no-multihost")]
     #[tokio::test]
     #[ignore = "requires a runner-owned loop or single-target dm-linear device"]
     async fn local_loop_owned_device_skips_product_protection() {
@@ -638,22 +646,40 @@ mod tests {
         protector.exit().await;
     }
 
-    #[tokio::test]
-    #[ignore = "requires the runner-owned dm device already fenced to an error target"]
-    async fn local_loop_fenced_device_keeps_scsi_error() {
-        let path = owned_device();
-        assert!(!is_loop_backed(&path).await.unwrap());
-        let expected = ScsiDevFile::new(&path).await.err().unwrap();
-        let selected = MultihostDevice::new(&path).await.err().unwrap();
-        assert_eq!(selected.raw_os_error(), expected.raw_os_error());
-        assert!(checker(&path).await.is_err());
-        assert!(MultiHostProtector::new(
+    async fn assert_scsi_rejected(path: &str) {
+        let expected = ScsiDevFile::new(path).await.err().unwrap();
+        let selected = MultihostDevice::new(path).await.err().unwrap();
+        let checker_error = checker(path).await.err().unwrap();
+        let protector_error = MultiHostProtector::new(
             "owned-loop-test".to_owned(),
-            &path,
+            path,
             Duration::ZERO,
             Box::new(|| Duration::from_secs(2)),
         )
         .await
-        .is_err());
+        .err()
+        .unwrap();
+        for error in [selected, checker_error, protector_error] {
+            assert_eq!(error.raw_os_error(), expected.raw_os_error());
+            assert_eq!(error.kind(), expected.kind());
+            assert_eq!(error.to_string(), expected.to_string());
+        }
+    }
+
+    #[cfg(not(feature = "local-loop-no-multihost"))]
+    #[tokio::test]
+    #[ignore = "requires a runner-owned loop or single-target dm-linear device"]
+    async fn local_loop_owned_device_keeps_scsi_error_without_feature() {
+        let path = owned_device();
+        assert_scsi_rejected(&path).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the runner-owned dm device already fenced to an error target"]
+    async fn local_loop_fenced_device_keeps_scsi_error() {
+        let path = owned_device();
+        #[cfg(feature = "local-loop-no-multihost")]
+        assert!(!is_loop_backed(&path).await.unwrap());
+        assert_scsi_rejected(&path).await;
     }
 }
