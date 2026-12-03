@@ -4,13 +4,13 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(any(test, feature = "local-loop-no-multihost"))]
+use std::os::{fd::AsRawFd, unix::fs::FileTypeExt};
+
 #[cfg(test)]
 use std::{
     fs::{File, OpenOptions},
-    os::{
-        fd::{AsRawFd, RawFd},
-        unix::fs::FileExt,
-    },
+    os::{fd::RawFd, unix::fs::FileExt},
 };
 
 use crc32fast::Hasher;
@@ -224,8 +224,54 @@ enum MultihostDevice {
     File(TestFileDevice),
 }
 
+#[cfg(feature = "local-loop-no-multihost")]
+fn loop_query_error(error: Error) -> Result<bool> {
+    match error.raw_os_error() {
+        Some(libc::ENOTTY | libc::EINVAL) => Ok(false),
+        _ => Err(error),
+    }
+}
+
+#[cfg(feature = "local-loop-no-multihost")]
+async fn is_loop_backed(path: &str) -> Result<bool> {
+    let file = tokio::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .await?;
+    if !file.metadata().await?.file_type().is_block_device() {
+        return Ok(false);
+    }
+
+    // SAFETY: loop_info64 is an integer/byte-array Linux UAPI structure. The
+    // live File owns the descriptor, and the writable output covers that type.
+    let mut info: super::aio::loop_info64 = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::ioctl(
+            file.as_raw_fd(),
+            super::aio::LOOP_GET_STATUS64 as libc::c_ulong,
+            &mut info,
+        )
+    };
+    match result {
+        0 => Ok(true),
+        value if value < 0 => loop_query_error(Error::last_os_error()),
+        _ => Err(Error::new(
+            ErrorKind::InvalidData,
+            "unexpected loop status query result",
+        )),
+    }
+}
+
 impl MultihostDevice {
     async fn new(path: &str) -> Result<Option<Self>> {
+        // With this feature enabled, a positive loop query selects the local
+        // development exception before the test-only regular-file fallback.
+        // Neither production nor test builds create a record or writer then.
+        #[cfg(feature = "local-loop-no-multihost")]
+        if is_loop_backed(path).await? {
+            return Ok(None);
+        }
         if let Some(file) = ScsiDevFile::new(path).await? {
             return Ok(Some(Self::Scsi(file)));
         }
@@ -491,5 +537,149 @@ impl MultiHostProtector {
         if let Some(notify) = self.notify.lock().await.take() {
             notify.notified().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[cfg(feature = "local-loop-no-multihost")]
+    #[test]
+    fn local_loop_query_error_classification() {
+        assert_eq!(std::mem::size_of::<super::super::aio::loop_info64>(), 232);
+        for code in [libc::ENOTTY, libc::EINVAL] {
+            assert!(!loop_query_error(Error::from_raw_os_error(code)).unwrap());
+        }
+        for code in [
+            libc::EPERM,
+            libc::EACCES,
+            libc::EIO,
+            libc::EAGAIN,
+            libc::EINTR,
+            libc::EBADF,
+        ] {
+            assert_eq!(
+                loop_query_error(Error::from_raw_os_error(code))
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(code)
+            );
+        }
+        assert!(loop_query_error(Error::other("unclassified query failure")).is_err());
+    }
+
+    #[tokio::test]
+    async fn local_loop_regular_file_keeps_test_protection() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file()
+            .set_len(RECORD_OFFSET + RECORD_SIZE as u64)
+            .unwrap();
+        let path = file.path().to_str().unwrap();
+        #[cfg(feature = "local-loop-no-multihost")]
+        assert!(!is_loop_backed(path).await.unwrap());
+        assert!(matches!(
+            MultihostDevice::new(path).await.unwrap(),
+            Some(MultihostDevice::File(_))
+        ));
+        let checker = checker(path).await.unwrap();
+        assert!(checker.file.is_some());
+        let writer = checker.check().await.unwrap().unwrap();
+        let record = Record::decode(
+            writer
+                .file
+                .read_block()
+                .await
+                .unwrap()
+                .slice_from(0, RECORD_SIZE),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(record.hostid, "owned-loop-test");
+        assert!(record.active);
+    }
+
+    async fn checker(path: &str) -> Result<Checker> {
+        Checker::new(
+            "owned-loop-test".to_owned(),
+            path,
+            Duration::ZERO,
+            Box::new(|| Duration::from_secs(2)),
+        )
+        .await
+    }
+
+    fn owned_device() -> String {
+        let path = std::env::var("UZFS_LOCAL_LOOP_TEST_DEVICE")
+            .expect("runner must supply an owned synthetic block device");
+        let expected: u64 = std::env::var("UZFS_LOCAL_LOOP_TEST_RDEV")
+            .expect("runner must supply its verified rdev")
+            .parse()
+            .unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert!(metadata.file_type().is_block_device());
+        assert_eq!(metadata.rdev(), expected);
+        path
+    }
+
+    #[cfg(feature = "local-loop-no-multihost")]
+    #[tokio::test]
+    #[ignore = "requires a runner-owned loop or single-target dm-linear device"]
+    async fn local_loop_owned_device_skips_product_protection() {
+        let path = owned_device();
+        // Reject an accidentally supplied non-loop device before any claim.
+        assert!(is_loop_backed(&path).await.unwrap());
+        assert!(MultihostDevice::new(&path).await.unwrap().is_none());
+        let checker = checker(&path).await.unwrap();
+        assert!(checker.file.is_none());
+        assert!(checker.check().await.unwrap().is_none());
+        let protector = MultiHostProtector::new(
+            "owned-loop-test".to_owned(),
+            &path,
+            Duration::ZERO,
+            Box::new(|| Duration::from_secs(2)),
+        )
+        .await
+        .unwrap();
+        assert!(protector.notify.lock().await.is_none());
+        protector.exit().await;
+    }
+
+    async fn assert_scsi_rejected(path: &str) {
+        let expected = ScsiDevFile::new(path).await.err().unwrap();
+        let selected = MultihostDevice::new(path).await.err().unwrap();
+        let checker_error = checker(path).await.err().unwrap();
+        let protector_error = MultiHostProtector::new(
+            "owned-loop-test".to_owned(),
+            path,
+            Duration::ZERO,
+            Box::new(|| Duration::from_secs(2)),
+        )
+        .await
+        .err()
+        .unwrap();
+        for error in [selected, checker_error, protector_error] {
+            assert_eq!(error.raw_os_error(), expected.raw_os_error());
+            assert_eq!(error.kind(), expected.kind());
+            assert_eq!(error.to_string(), expected.to_string());
+        }
+    }
+
+    #[cfg(not(feature = "local-loop-no-multihost"))]
+    #[tokio::test]
+    #[ignore = "requires a runner-owned loop or single-target dm-linear device"]
+    async fn local_loop_owned_device_keeps_scsi_error_without_feature() {
+        let path = owned_device();
+        assert_scsi_rejected(&path).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the runner-owned dm device already fenced to an error target"]
+    async fn local_loop_fenced_device_keeps_scsi_error() {
+        let path = owned_device();
+        #[cfg(feature = "local-loop-no-multihost")]
+        assert!(!is_loop_backed(&path).await.unwrap());
+        assert_scsi_rejected(&path).await;
     }
 }

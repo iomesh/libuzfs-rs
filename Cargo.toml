@@ -3,6 +3,9 @@ name = "uzfs"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+local-loop-no-multihost = []
+
 [lib]
 crate-type = ["staticlib", "rlib"]
 
