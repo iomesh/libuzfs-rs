@@ -1303,17 +1303,24 @@ impl Dataset {
         }
     }
 
+    /// Returns the entry's inode number and stored name.
+    /// Looks up the exact name when `case_sensitive` is true and folds case otherwise.
+    /// An insensitive lookup returns the lowest collision ID among matching names.
+    /// Directories created without case folding support exact lookups.
     pub async fn lookup_dentry<P: CStrArgument>(
         &self,
         ino_hdl: &InodeHandle,
         name: P,
-    ) -> Result<u64> {
+        case_sensitive: bool,
+    ) -> Result<(u64, CString)> {
         let _guard = self.metrics.record(RequestMethod::LookupDentry, 0);
         let cname = name.into_cstr();
         let mut arg = LibuzfsLookupDentryArg {
             dihp: ino_hdl.ihp,
             name: cname.as_ref().as_ptr(),
+            case_sensitive,
             ino: 0,
+            realname: [0; MAX_NAME_SIZE],
             err: 0,
         };
 
@@ -1322,7 +1329,8 @@ impl Dataset {
         CoroutineFuture::new(libuzfs_lookup_dentry_c, arg_usize).await;
 
         if arg.err == 0 {
-            Ok(arg.ino)
+            let realname = unsafe { CStr::from_ptr(arg.realname.as_ptr()) }.to_owned();
+            Ok((arg.ino, realname))
         } else {
             Err(io::Error::from_raw_os_error(arg.err))
         }

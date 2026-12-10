@@ -12,7 +12,7 @@ use crate::sync::sync_c::*;
 use crate::UzfsDentry;
 
 const MAX_POOL_NAME_SIZE: i32 = 32;
-const MAX_NAME_SIZE: usize = 256;
+pub(crate) const MAX_NAME_SIZE: usize = 256;
 const MAX_KVATTR_VALUE_SIZE: usize = 8192;
 
 #[repr(C)]
@@ -975,8 +975,10 @@ pub unsafe extern "C" fn libuzfs_delete_entry_c(arg: *mut c_void) {
 pub struct LibuzfsLookupDentryArg {
     pub dihp: *mut libuzfs_inode_handle_t,
     pub name: *const c_char,
+    pub case_sensitive: bool,
 
     pub ino: u64,
+    pub realname: [c_char; MAX_NAME_SIZE],
     pub err: i32,
 }
 
@@ -986,7 +988,14 @@ unsafe impl Sync for LibuzfsLookupDentryArg {}
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn libuzfs_lookup_dentry_c(arg: *mut c_void) {
     let arg = &mut *(arg as *mut LibuzfsLookupDentryArg);
-    arg.err = libuzfs_dentry_lookup(arg.dihp, arg.name, &mut arg.ino);
+    arg.err = libuzfs_dentry_lookup(
+        arg.dihp,
+        arg.name,
+        &mut arg.ino,
+        arg.case_sensitive as boolean_t,
+        arg.realname.as_mut_ptr(),
+        arg.realname.len(),
+    );
 }
 
 pub struct LibuzfsIterateDentryArg {

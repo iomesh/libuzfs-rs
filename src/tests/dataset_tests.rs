@@ -134,7 +134,7 @@ async fn uzfs_test() {
         ds.wait_synced().await;
         assert!(ds.get_last_synced_txg() >= txg);
 
-        let tmp_dentry_data_read = ds.lookup_dentry(&sb_hdl, tmp_name).await.unwrap();
+        let (tmp_dentry_data_read, _) = ds.lookup_dentry(&sb_hdl, tmp_name, true).await.unwrap();
         ds.release_inode_handle(&mut sb_hdl).await;
         assert_eq!(tmp_ino, tmp_dentry_data_read);
 
@@ -196,7 +196,7 @@ async fn uzfs_test() {
             .create_dentry(&mut dir_hdl, file_name, file_ino)
             .await
             .unwrap();
-        let dentry_data_read = ds.lookup_dentry(&dir_hdl, file_name).await.unwrap();
+        let (dentry_data_read, _) = ds.lookup_dentry(&dir_hdl, file_name, true).await.unwrap();
         assert_eq!(file_ino, dentry_data_read);
         ds.wait_synced().await;
         assert!(ds.get_last_synced_txg() >= txg);
@@ -280,7 +280,7 @@ async fn uzfs_test() {
         let value_read = ds.get_kvattr(&sb_hdl, key).await.unwrap();
         assert_eq!(value_read.as_slice(), value.as_bytes());
 
-        let tmp_dentry_data_read = ds.lookup_dentry(&sb_hdl, tmp_name).await.unwrap();
+        let (tmp_dentry_data_read, _) = ds.lookup_dentry(&sb_hdl, tmp_name, true).await.unwrap();
         ds.release_inode_handle(&mut sb_hdl).await;
         assert_eq!(tmp_ino, tmp_dentry_data_read);
 
@@ -302,7 +302,7 @@ async fn uzfs_test() {
         assert_eq!(ds.list_object().await.unwrap(), num + 2);
 
         let mut dir_hdl = ds.get_inode_handle(dir_ino, dir_gen, false).await.unwrap();
-        let dentry_data_read = ds.lookup_dentry(&dir_hdl, file_name).await.unwrap();
+        let (dentry_data_read, _) = ds.lookup_dentry(&dir_hdl, file_name, true).await.unwrap();
         assert_eq!(file_ino, dentry_data_read);
 
         let (detries, done) = ds.iterate_dentry(&dir_hdl, 0, 4096).await.unwrap();
@@ -2062,6 +2062,150 @@ async fn next_block_test() {
     assert_eq!(size, 65536);
 
     ds.release_inode_handle(&mut ino_hdl).await;
+    ds.close().await.unwrap();
+    uzfs_env_fini().await;
+}
+
+async fn open_dentry_lookup_test_dataset(dsname: &str, env: &UzfsTestEnv) -> Dataset {
+    Dataset::init(
+        dsname,
+        env.get_dev_path(),
+        DatasetType::Meta,
+        0,
+        false,
+        None,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn dentry_lookup_case_modes() {
+    let env = UzfsTestEnv::new(100 * 1024 * 1024);
+    uzfs_env_init().await;
+    let ds = open_dentry_lookup_test_dataset("dentry_lookup_case_modes/ds", &env).await;
+    let mut dir = ds.create_inode(InodeType::DIR).await.unwrap();
+
+    for (name, alternate, value) in [("Readme", "README", 11), ("Résumé", "RÉSUMÉ", 12)] {
+        ds.create_dentry(&mut dir, name, value).await.unwrap();
+        let expected = (value, CString::new(name).unwrap());
+        assert_eq!(ds.lookup_dentry(&dir, name, true).await.unwrap(), expected);
+        assert_eq!(
+            ds.lookup_dentry(&dir, alternate, true)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            ds.lookup_dentry(&dir, alternate, false).await.unwrap(),
+            expected
+        );
+    }
+    assert_eq!(
+        ds.lookup_dentry(&dir, "missing", false)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+
+    ds.release_inode_handle(&mut dir).await;
+    ds.close().await.unwrap();
+    uzfs_env_fini().await;
+}
+
+#[tokio::test]
+async fn dentry_lookup_case_collisions() {
+    let env = UzfsTestEnv::new(100 * 1024 * 1024);
+    uzfs_env_init().await;
+    let ds = open_dentry_lookup_test_dataset("dentry_lookup_case_collisions/ds", &env).await;
+
+    // The 255-byte names exercise FatZAP and fill the output buffer.
+    for prefix in [String::new(), "x".repeat(249)] {
+        let mut dir = ds.create_inode(InodeType::DIR).await.unwrap();
+        let title = format!("{prefix}Readme");
+        let lower = format!("{prefix}readme");
+        let upper = format!("{prefix}README");
+
+        ds.create_dentry(&mut dir, &title, 21).await.unwrap();
+        ds.create_dentry(&mut dir, &lower, 22).await.unwrap();
+        assert_eq!(
+            ds.create_dentry(&mut dir, &title, 23)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AlreadyExists
+        );
+
+        let title_entry = (21, CString::new(title.as_bytes()).unwrap());
+        let lower_entry = (22, CString::new(lower.as_bytes()).unwrap());
+        assert_eq!(
+            ds.lookup_dentry(&dir, &title, true).await.unwrap(),
+            title_entry
+        );
+        assert_eq!(
+            ds.lookup_dentry(&dir, &lower, true).await.unwrap(),
+            lower_entry
+        );
+        assert_eq!(
+            ds.lookup_dentry(&dir, &lower, false).await.unwrap(),
+            title_entry
+        );
+        assert_eq!(
+            ds.lookup_dentry(&dir, &upper, false).await.unwrap(),
+            title_entry
+        );
+
+        ds.delete_dentry(&mut dir, &title).await.unwrap();
+        assert_eq!(
+            ds.lookup_dentry(&dir, &upper, false).await.unwrap(),
+            lower_entry
+        );
+        ds.release_inode_handle(&mut dir).await;
+    }
+
+    ds.close().await.unwrap();
+    uzfs_env_fini().await;
+}
+
+#[tokio::test]
+async fn dentry_lookup_case_after_claim_and_reopen() {
+    let env = UzfsTestEnv::new(100 * 1024 * 1024);
+    let dsname = "dentry_lookup_case_after_claim/ds";
+    let ino = 128;
+    let generation = 1234;
+    uzfs_env_init().await;
+
+    let ds = open_dentry_lookup_test_dataset(dsname, &env).await;
+    ds.claim_inode(ino, generation, InodeType::DIR)
+        .await
+        .unwrap();
+    let mut dir = ds.get_inode_handle(ino, generation, false).await.unwrap();
+    ds.create_dentry(&mut dir, "Found", 31).await.unwrap();
+    ds.release_inode_handle(&mut dir).await;
+    ds.close().await.unwrap();
+
+    let ds = open_dentry_lookup_test_dataset(dsname, &env).await;
+    let mut dir = ds.get_inode_handle(ino, generation, false).await.unwrap();
+    let expected = (31, CString::new("Found").unwrap());
+    assert_eq!(
+        ds.lookup_dentry(&dir, "Found", true).await.unwrap(),
+        expected
+    );
+    assert_eq!(
+        ds.lookup_dentry(&dir, "found", false).await.unwrap(),
+        expected
+    );
+    assert_eq!(
+        ds.lookup_dentry(&dir, "found", true)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+
+    ds.release_inode_handle(&mut dir).await;
     ds.close().await.unwrap();
     uzfs_env_fini().await;
 }
