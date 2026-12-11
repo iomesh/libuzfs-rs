@@ -517,6 +517,40 @@ async fn uzfs_claim_test() {
     uzfs_env_fini().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn release_deleted_inode_with_spilled_attributes() {
+    uzfs_env_init().await;
+    let env = UzfsTestEnv::new(100 * 1024 * 1024);
+    let ds = Dataset::init(
+        "spill-delete/ds",
+        env.get_dev_path(),
+        DatasetType::Meta,
+        0,
+        false,
+    )
+    .await
+    .unwrap();
+
+    for inode_type in [InodeType::DIR, InodeType::FILE] {
+        let mut handle = ds.create_inode(inode_type).await.unwrap();
+        // Use a value larger than the metadata dnode's bonus buffer.
+        let value = vec![0x5a; 2048];
+        ds.set_kvattr(&mut handle, "spilled", &value, KvSetOption::None as u32)
+            .await
+            .unwrap();
+        ds.wait_synced().await;
+        assert_eq!(ds.get_kvattr(&handle, "spilled").await.unwrap(), value);
+
+        ds.delete_inode(&mut handle, inode_type).await.unwrap();
+        // The cache can retain the handle after the deleting txg syncs.
+        ds.wait_synced().await;
+        ds.release_inode_handle(&mut handle).await;
+    }
+
+    ds.close().await.unwrap();
+    uzfs_env_fini().await;
+}
+
 #[test]
 fn bonus_accounting_after_inode_delete_test() {
     // ARC counters are process-global. Run this case alone even when the
