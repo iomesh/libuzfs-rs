@@ -1477,6 +1477,7 @@ async fn uzfs_attr_test() {
                     );
                 }
             }
+            ds_cloned.delete_inode(&mut ino_hdl, inode_type).await;
             ds_cloned.release_inode_handle(&mut ino_hdl).await;
         }));
     }
