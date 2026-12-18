@@ -3,12 +3,14 @@
 set -e
 
 TOP_SRCDIR=$1
-ENABLE_DEBUG=$2
-ENABLE_ASAN=$3
+ENABLE_DEBUG=${2:-no}
+ENABLE_ASAN=${3:-no}
 
 ZFS_DIR=${TOP_SRCDIR}/zfs
-ZFS_ZIP=${ZFS_PKG}.zip
-INSTALL_DIR=${TOP_SRCDIR}/install
+PROFILE=release
+[ "$ENABLE_DEBUG" = yes ] && PROFILE=debug
+[ "$ENABLE_ASAN" = yes ] && PROFILE+=-asan
+INSTALL_DIR=${LIBUZFS_INSTALL_DIR:-${TOP_SRCDIR}/install/standalone/${PROFILE}}
 LIBUZFS=${INSTALL_DIR}/lib/libuzfs.a
 LIBUZFS_PC=${INSTALL_DIR}/lib/pkgconfig/libuzfs.pc
 
@@ -18,8 +20,14 @@ if [ "${ENABLE_DEBUG}" = "yes" ]; then
 fi;
 
 build_libuzfs_lib() {
-    cd ${ZFS_DIR}
-    ./autogen.sh && CFLAGS=${CFLAGS} ./configure --with-config=user --enable-shared=no --enable-debuginfo=${ENABLE_DEBUG} --enable-debug=${ENABLE_DEBUG} --enable-asan=${ENABLE_ASAN} --prefix=${INSTALL_DIR} && make gitrev
+    cd "${ZFS_DIR}"
+    ./autogen.sh
+    # Keep object files from different configurations separate.
+    BUILD_DIR=$(mktemp -d)
+    trap 'rm -rf "$BUILD_DIR"' EXIT
+    cd "$BUILD_DIR"
+    CFLAGS=${CFLAGS} "${ZFS_DIR}/configure" --with-config=user --enable-shared=no --enable-debuginfo=${ENABLE_DEBUG} --enable-debug=${ENABLE_DEBUG} --enable-asan=${ENABLE_ASAN} --prefix=${INSTALL_DIR}
+    make gitrev
     cd lib
     make -j && make install
     cd ../include
@@ -27,20 +35,11 @@ build_libuzfs_lib() {
     cd ${TOP_SRCDIR}
 }
 
-setup_libuzfs_pc() {
-    cp ${LIBUZFS_PC} ${TOP_SRCDIR}/libuzfs.pc
-}
-
-
-[ -f libuzfs.pc ] && [ -f ${LIBUZFS} ] && {
-    exit 0
-}
-
-[ -f ${LIBUZFS} ] && {
-    setup_libuzfs_pc
+[ -f "${LIBUZFS}" ] && [ -f "${LIBUZFS_PC}" ] && {
     exit 0
 }
 
 git submodule sync --recursive
 build_libuzfs_lib
-setup_libuzfs_pc
+# The cached checkout can move when copied into a container.
+sed -i 's|^prefix=.*|prefix=${pcfiledir}/../..|' "${LIBUZFS_PC}"

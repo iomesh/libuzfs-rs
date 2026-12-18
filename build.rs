@@ -1,29 +1,34 @@
 use std::{env, fs, process::Command};
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=ENABLE_ASAN");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=scripts/build_libuzfs_src.sh");
     println!("cargo:rerun-if-changed=src/bindings/wrapper.h");
     println!("cargo:rerun-if-changed=src/io/wrapper.h");
     println!("cargo:rerun-if-changed=zfs");
 
     let root = fs::canonicalize(".").unwrap();
+    let mut profile = env::var("PROFILE").unwrap();
+    let enable_debug = if profile == "release" { "no" } else { "yes" };
+    let enable_asan = env::var("ENABLE_ASAN").unwrap_or_else(|_| "no".to_owned());
 
-    let enable_debug = if env::var("PROFILE").unwrap() == *"release" {
-        "no"
-    } else {
-        "yes"
-    };
+    if enable_asan == "yes" {
+        profile.push_str("-asan");
+    }
+    let target = env::var("TARGET").unwrap();
+    let install = root.join("install").join(target).join(profile);
 
-    let enable_asan = env::var("ENABLE_ASAN").unwrap_or("no".to_owned());
-
-    Command::new("make")
+    let status = Command::new("make")
+        .env("LIBUZFS_INSTALL_DIR", &install)
         .env("ENABLE_DEBUG", enable_debug)
         .env("ENABLE_ASAN", enable_asan)
         .args(["-C", root.to_str().unwrap(), "build_libuzfs_src"])
         .status()
         .expect("failed to make libuzfs");
 
-    env::set_var("PKG_CONFIG_PATH", root);
+    assert!(status.success(), "failed to build libuzfs");
+    env::set_var("PKG_CONFIG_PATH", install.join("lib/pkgconfig"));
 
     // probe_library tells cargo all link info of libuzfs automatically
     let lib = pkg_config::probe_library("libuzfs").unwrap();
