@@ -4,7 +4,6 @@ use prometheus_client::metrics::{
     gauge::Gauge,
     histogram::{exponential_buckets, Histogram},
 };
-use std::ptr::slice_from_raw_parts;
 use std::time::Instant;
 use strum_macros::Display;
 use strum_macros::EnumIter;
@@ -139,8 +138,6 @@ pub struct TxgLabel {
     pub stage: TxgStage,
 }
 
-const ZIO_STAGES: usize = 25;
-
 #[derive(Copy, Clone, Debug, Hash, PartialEq, Eq, EncodeLabelValue, EnumIter, Display)]
 pub enum ZioStage {
     Open = 0,
@@ -168,6 +165,14 @@ pub enum ZioStage {
     VdevIoAssess,
     ChecksumVerify,
     Done,
+    /// From AIO argument preparation to entry into the completion callback.
+    AioSubmitToComplete,
+    /// Completion processing after subtracting task queue wait time.
+    AioCompletion,
+    IssueQueueWait,
+    HighPriorityIssueQueueWait,
+    InterruptQueueWait,
+    HighPriorityInterruptQueueWait,
 }
 
 impl TryFrom<usize> for ZioStage {
@@ -199,6 +204,12 @@ impl TryFrom<usize> for ZioStage {
             22 => Ok(Self::VdevIoAssess),
             23 => Ok(Self::ChecksumVerify),
             24 => Ok(Self::Done),
+            25 => Ok(Self::AioSubmitToComplete),
+            26 => Ok(Self::AioCompletion),
+            27 => Ok(Self::IssueQueueWait),
+            28 => Ok(Self::HighPriorityIssueQueueWait),
+            29 => Ok(Self::InterruptQueueWait),
+            30 => Ok(Self::HighPriorityInterruptQueueWait),
             other => Err(other),
         }
     }
@@ -214,6 +225,8 @@ pub struct IoMetrics {
     pub txg_delays: Family<TxgLabel, Histogram>,
     pub read_delays: Family<ZioLabel, Histogram>,
     pub write_delays: Family<ZioLabel, Histogram>,
+    pub read_zio_inflight: Family<ZioLabel, Gauge>,
+    pub write_zio_inflight: Family<ZioLabel, Gauge>,
 }
 
 impl IoMetrics {
@@ -227,11 +240,15 @@ impl IoMetrics {
         let write_delays = Family::<ZioLabel, Histogram>::new_with_constructor(|| {
             Histogram::new(exponential_buckets(1.0, 2.0, 30))
         });
+        let read_zio_inflight = Family::<ZioLabel, Gauge>::new_with_constructor(Gauge::default);
+        let write_zio_inflight = Family::<ZioLabel, Gauge>::new_with_constructor(Gauge::default);
 
         Self {
             txg_delays,
             read_delays,
             write_delays,
+            read_zio_inflight,
+            write_zio_inflight,
         }
     }
 
@@ -241,29 +258,35 @@ impl IoMetrics {
             .observe(delay_ns as f64);
     }
 
-    fn record_zio(&self, stages: &[i64], read: bool) {
-        let mut lastidx = 0;
-        let mut last = stages[lastidx];
-        for (i, stage_start) in stages.iter().enumerate() {
-            if i <= lastidx {
-                continue;
-            }
+    fn record_zio(&self, cost: i64, last_stage: i32, cur_stage: i32, read: bool) {
+        let last_stage = usize::try_from(last_stage)
+            .ok()
+            .and_then(|stage| ZioStage::try_from(stage).ok());
+        let cur_stage = usize::try_from(cur_stage)
+            .ok()
+            .and_then(|stage| ZioStage::try_from(stage).ok());
 
-            let start = *stage_start;
-            if start > 0 {
-                let label = ZioLabel {
-                    zio_stage: lastidx.try_into().unwrap(),
-                };
-                let histogram = if read {
-                    &self.read_delays
-                } else {
-                    &self.write_delays
-                };
-                histogram
-                    .get_or_create(&label)
-                    .observe((start - last) as f64);
-                lastidx = i;
-                last = start;
+        if let Some(stage) = last_stage {
+            let label = ZioLabel { zio_stage: stage };
+            let histogram = if read {
+                &self.read_delays
+            } else {
+                &self.write_delays
+            };
+            histogram.get_or_create(&label).observe(cost.max(0) as f64);
+        }
+
+        if last_stage != cur_stage {
+            let inflight = if read {
+                &self.read_zio_inflight
+            } else {
+                &self.write_zio_inflight
+            };
+            if let Some(stage) = last_stage {
+                inflight.get_or_create(&ZioLabel { zio_stage: stage }).dec();
+            }
+            if let Some(stage) = cur_stage {
+                inflight.get_or_create(&ZioLabel { zio_stage: stage }).inc();
             }
         }
     }
@@ -286,7 +309,11 @@ impl UzfsMetrics {
         })
     }
 
-    pub(crate) fn record(&self, method: RequestMethod, request_size: usize) -> MetricsGuard {
+    pub(crate) fn record<'a>(
+        &'a self,
+        method: RequestMethod,
+        request_size: usize,
+    ) -> MetricsGuard<'a> {
         MetricsGuard::new(method, request_size, &self.req_metrics)
     }
 }
@@ -304,10 +331,13 @@ pub(crate) unsafe extern "C" fn record_txg_delay(
 
 pub(crate) unsafe extern "C" fn record_zio(
     metrics: *const libc::c_void,
-    stages: *const i64,
+    cost: i64,
+    last_stage: i32,
+    cur_stage: i32,
     read: i32,
 ) {
     let metrics = &*(metrics as *const UzfsMetrics);
-    let stages = &*slice_from_raw_parts(stages, ZIO_STAGES);
-    metrics.io_metrics.record_zio(stages, read != 0);
+    metrics
+        .io_metrics
+        .record_zio(cost, last_stage, cur_stage, read != 0);
 }
