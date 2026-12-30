@@ -33,17 +33,17 @@ The primary goal of libuzfs-rs is to provide Rust APIs based on ZFS and efficien
 
 #### uzfs-bench
 
-uzfs-bench is a bench for data read and write
+The default run tests 8, 64 and 256 KiB data blocks with data checksums disabled. Each of the 48 workers owns one 4 GiB object and issues one request at a time. Each configuration starts with a full 192 GiB pass of 1 MiB synchronous sequential writes. After TXG sync, workers read the full objects sequentially in 1 MiB requests, then run 4 KiB random reads and 4 KiB synchronous random writes separately. Each random phase uses 4 KiB aligned offsets, a 5 second warmup and 60 seconds of measurement. Reads use the zero-copy API.
 
-1. Compile binaries
+**`--create` allows the benchmark to format the target and can overwrite data.** Use a dedicated empty device or a preallocated test file with room for 192 GiB plus metadata, logging and copy-on-write overhead. Each configuration removes its test objects and exports the pool. The `uzfsbench/ds` dataset remains available for subsequent runs without `--create`.
 
-`cargo build --all --release`
+```sh
+cargo build --release --bin uzfs-bench
+./target/release/uzfs-bench /path/to/disposable-device --create
+./target/release/uzfs-bench /path/to/disposable-device --block-kib 64
+```
 
-2. Run uzfs-bench
-
-`./target/release/uzfs-bench <dev_path> false`
-
-`dev_name` can also be file path
+Use `--workers`, `--file-mib`, `--warmup-secs` and `--random-secs` to change the workload. Lines starting with `HEADER,` and `RESULT,` report request counts, elapsed time, IOPS, MiB/s, and average and P99 latency in microseconds.
 
 ### libuzfs-rs Components
 
@@ -65,10 +65,14 @@ pub async fn init(
     dstype: DatasetType,
     max_blksize: u32,
     already_formatted: bool,
-    hostid: Option<String>,
+    hostid: Option<MultihostConfig>,
 ) -> Result<Self> {}
 pub async fn close(&self) -> Result<()> {}
 ```
+
+Creating or reopening a dataset with `Dataset::init` persists `checksum=off` for subsequent data writes. Existing blocks retain their original checksum settings until rewritten. Metadata remains checksummed.
+
+New pools enable `feature@lz4_compress` by default. Calling `Dataset::init` on an older pool permanently enables this feature for the entire pool. Before opening an older pool, check that all systems that import it support LZ4. New indirect and spill blocks use LZ4. Existing LZJB blocks retain their format until rewritten. The compression policy for regular data blocks stays unchanged.
 
 #### InodeHandle
 

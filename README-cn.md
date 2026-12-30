@@ -33,17 +33,17 @@ libuzfs-rs 的核心目标是基于 ZFS 提供 Rust API，并尽量减小将 ZFS
 
 #### uzfs-bench
 
-uzfs-bench 是数据读写吞吐测试
+默认测试 8、64、256 KiB 三种数据块大小，均关闭普通数据块校验。48 个并发任务各自操作一个 4 GiB 对象，每个任务同时最多一个请求。每组先用 1 MiB 同步顺序写填满 192 GiB，等待 TXG 同步，再依次跑 1 MiB 全量顺序读、4 KiB 随机读和 4 KiB 随机同步写。随机偏移按 4 KiB 对齐，每项预热 5 秒、测量 60 秒。读使用零拷贝接口。
 
-1. 编译二进制
+**`--create` 允许格式化目标，可能覆盖数据。** 仅使用专用空盘或预先创建的测试文件，需为 192 GiB 数据以及元数据、日志和写时复制预留空间。每组结束后会删除本组对象并导出池，保留 `uzfsbench/ds`。再次运行时省略 `--create`。
 
-`cargo build --all --release`
+```sh
+cargo build --release --bin uzfs-bench
+./target/release/uzfs-bench /path/to/disposable-device --create
+./target/release/uzfs-bench /path/to/disposable-device --block-kib 64
+```
 
-2. 运行uzfs-bench
-
-`./target/release/uzfs-bench <dev_path> false`
-
-其中 `dev_name` 也可以是 size > 128GiB 的普通文件
+可用 `--workers`、`--file-mib`、`--warmup-secs` 和 `--random-secs` 调整规模和时长。以 `HEADER,` 和 `RESULT,` 开头的行包含每组的请求数、耗时、IOPS、MiB/s、平均延迟和 P99 延迟（微秒）。
 
 ### libuzfs-rs组件
 
@@ -65,10 +65,14 @@ pub async fn init(
     dstype: DatasetType,
     max_blksize: u32,
     already_formatted: bool,
-    hostid: Option<String>,
+    hostid: Option<MultihostConfig>,
 ) -> Result<Self> {}
 pub async fn close(&self) -> Result<()> {}
 ```
+
+新建或重新打开 Dataset 时，`Dataset::init` 会将数据集的 `checksum` 属性设为 `off` 并持久化。后续写入的普通数据块不再计算校验和，已有块在重写前保留原有校验方式。元数据仍然校验。
+
+新池默认启用 `feature@lz4_compress`。在旧池上调用 `Dataset::init` 也会永久启用该特性，影响池内所有 Dataset。打开旧池前，请确认所有需要导入该池的系统都支持 LZ4。后续写入的间接块和 spill 块使用 LZ4，原有 LZJB 块在重写前仍按 LZJB 解压。普通数据块的压缩策略保持不变。
 
 #### InodeHandle
 
