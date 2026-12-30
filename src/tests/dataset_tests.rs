@@ -2089,6 +2089,7 @@ async fn read_zero_copy_test() {
                         data_read.extend_from_slice(slice);
                     }
                     assert_eq!(data_read, buf, "slices: {:?}", read_buf.as_slices());
+                    drop(read_buf);
 
                     ds.delete_object(&mut ino_hdl).await.unwrap();
                     ds.release_inode_handle(&mut ino_hdl).await;
@@ -2100,7 +2101,27 @@ async fn read_zero_copy_test() {
         }
     }
 
-    ds.close().await.unwrap();
+    let obj = ds.create_objects(1).await.unwrap().0[0];
+    let mut hdl = ds.get_inode_handle(obj, u64::MAX, true).await.unwrap();
+    ds.write_object(&hdl, 0, false, vec![&[42; 4096]])
+        .await
+        .unwrap();
+    let eof = ds.read_object_zero_copy(&hdl, 4096, 1).await.unwrap();
+    assert!(eof.as_slices().is_empty());
+    drop(eof);
+
+    // Close must wait for the outstanding zero-copy buffer.
+    let buf = ds.read_object_zero_copy(&hdl, 0, 4096).await.unwrap();
+    let mut close = std::pin::pin!(ds.close());
+    assert!(futures::poll!(&mut close).is_pending());
+
+    // Dropping on a non-Tokio thread must schedule release on the read runtime.
+    std::thread::spawn(move || drop(buf)).join().unwrap();
+    ds.release_inode_handle(&mut hdl).await;
+    tokio::time::timeout(Duration::from_secs(10), close)
+        .await
+        .unwrap()
+        .unwrap();
     uzfs_env_fini().await;
 }
 

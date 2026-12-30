@@ -26,7 +26,7 @@ crossbeam-utils = "0.8.20"
 timerfd = "1.6.0"
 pin-project = "1.0.12"
 crc32fast = "1.3.2"
-tokio-util = "0.7.13"
+tokio-util = { version = "0.7.13", features = ["rt"] }
 rand = { version = "0.8.5", features = ["small_rng"] }
 
 [dev-dependencies]

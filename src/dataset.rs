@@ -3,7 +3,6 @@ use std::ffi::CString;
 use std::io;
 use std::io::Error;
 use std::io::ErrorKind;
-use std::mem;
 use std::os::raw::{c_char, c_void};
 use std::ptr::null_mut;
 use std::ptr::slice_from_raw_parts;
@@ -12,9 +11,10 @@ use std::time::Duration;
 use cstr_argument::CStrArgument;
 use io::Result;
 use once_cell::sync::OnceCell;
-use tokio::sync::mpsc::unbounded_channel;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::runtime::Handle;
 use tokio::sync::Mutex;
+use tokio_util::task::task_tracker::TaskTrackerToken;
+use tokio_util::task::TaskTracker;
 
 use crate::bindings::async_sys::*;
 use crate::bindings::sys::*;
@@ -186,35 +186,26 @@ pub enum KvSetOption {
     NeedLog = 1 << 1,
 }
 
-struct ReadBuf(libuzfs_read_buf_t);
-
-impl Default for ReadBuf {
-    fn default() -> Self {
-        Self(libuzfs_read_buf {
-            ihp: null_mut(),
-            lr: null_mut(),
-            offset: 0,
-            nread: 0,
-            dbpp: null_mut(),
-            num_bufs: 0,
-        })
-    }
+struct ReadBuf {
+    data: libuzfs_read_buf_t,
+    // Keep the dataset open until the C release has finished.
+    _token: TaskTrackerToken,
 }
 
 impl ReadBuf {
     async fn release(mut self) {
-        let buf_usize = &mut self.0 as *mut _ as usize;
+        let buf_usize = &mut self.data as *mut _ as usize;
         CoroutineFuture::new(libuzfs_read_buf_rele_c, buf_usize).await;
-        mem::forget(self);
+        self.data = Default::default();
     }
 }
 
 impl Drop for ReadBuf {
     fn drop(&mut self) {
         assert!(
-            self.0.lr.is_null() && self.0.dbpp.is_null(),
+            self.data.lr.is_null() && self.data.dbpp.is_null() && self.data.ihp.is_null(),
             "non-empty read buf {:?} cannot be dropped!",
-            self.0
+            self.data
         )
     }
 }
@@ -223,16 +214,20 @@ unsafe impl Send for ReadBuf {}
 unsafe impl Sync for ReadBuf {}
 
 pub struct ReadBufWrapper {
-    data: ReadBuf,
-    sender: UnboundedSender<ReadBuf>,
+    buf: Option<ReadBuf>,
+    runtime: Handle,
 }
 
 impl ReadBufWrapper {
     #[inline]
     pub fn as_slices(&self) -> Vec<&[u8]> {
-        let len = self.data.0.num_bufs as usize;
+        let Some(buf) = &self.buf else {
+            return Vec::new();
+        };
+        let data = &buf.data;
+        let len = data.num_bufs as usize;
         let mut slices = Vec::with_capacity(len);
-        unsafe { libuzfs_read_buf_to_slices(&self.data.0, slices.as_mut_ptr()) };
+        unsafe { libuzfs_read_buf_to_slices(data, slices.as_mut_ptr()) };
         unsafe { slices.set_len(len) };
         slices
             .into_iter()
@@ -243,45 +238,10 @@ impl ReadBufWrapper {
 
 impl Drop for ReadBufWrapper {
     fn drop(&mut self) {
-        self.sender.send(std::mem::take(&mut self.data)).unwrap();
-    }
-}
-
-struct ReadBufReleaser {
-    sender: std::sync::RwLock<Option<UnboundedSender<ReadBuf>>>,
-}
-
-impl ReadBufReleaser {
-    fn new() -> Self {
-        let (sender, mut receiver) = unbounded_channel::<ReadBuf>();
-        tokio::spawn(async move {
-            loop {
-                let mut bufs = Vec::with_capacity(256);
-                let nrecv = receiver.recv_many(&mut bufs, 256).await;
-                for buf in bufs {
-                    buf.release().await;
-                }
-
-                if nrecv == 0 {
-                    break;
-                }
-            }
-        });
-
-        Self {
-            sender: std::sync::RwLock::new(Some(sender)),
+        // The wrapper may be dropped on a thread outside Tokio.
+        if let Some(buf) = self.buf.take() {
+            self.runtime.spawn(buf.release());
         }
-    }
-
-    fn wrap_read_buf(&self, data: libuzfs_read_buf_t) -> ReadBufWrapper {
-        ReadBufWrapper {
-            data: ReadBuf(data),
-            sender: self.sender.read().unwrap().clone().unwrap(),
-        }
-    }
-
-    fn exit(&self) {
-        self.sender.write().unwrap().take();
     }
 }
 
@@ -290,7 +250,7 @@ pub struct Dataset {
     zhp: *mut libuzfs_zpool_handle_t,
     poolname: CString,
     metrics: Box<UzfsMetrics>,
-    buf_releaser: ReadBufReleaser,
+    read_bufs: TaskTracker,
     protector: Option<MultiHostProtector>,
 }
 
@@ -389,7 +349,7 @@ impl Dataset {
                 zhp: arg.zhp,
                 poolname,
                 metrics,
-                buf_releaser: ReadBufReleaser::new(),
+                read_bufs: TaskTracker::new(),
                 protector,
             })
         }
@@ -428,8 +388,11 @@ impl Dataset {
         }
     }
 
+    /// Waits for all zero-copy reads and their asynchronous releases.
+    /// Drop outstanding read buffers before awaiting close.
     pub async fn close(&self) -> Result<()> {
-        self.buf_releaser.exit();
+        self.read_bufs.close();
+        self.read_bufs.wait().await;
 
         let mut arg = LibuzfsDatasetFiniArg {
             dhp: self.dhp,
@@ -818,30 +781,31 @@ impl Dataset {
         let _guard = self
             .metrics
             .record(RequestMethod::ReadObject, size as usize);
+        // Register before checking for close so it cannot miss an in-flight read.
+        let token = self.read_bufs.token();
+        let runtime = Handle::current();
         let mut arg = ReadObjectZeroCopyArg {
             ihp: ino_hdl.ihp,
             offset,
             size,
             err: 0,
-            data: libuzfs_read_buf {
-                ihp: null_mut(),
-                lr: null_mut(),
-                offset: 0,
-                nread: 0,
-                dbpp: null_mut(),
-                num_bufs: 0,
-            },
+            data: Default::default(),
         };
 
         let arg_usize = &mut arg as *mut _ as usize;
 
         CoroutineFuture::new(libuzfs_read_object_zero_copy_c, arg_usize).await;
 
-        if arg.err == 0 {
-            Ok(self.buf_releaser.wrap_read_buf(arg.data))
-        } else {
-            Err(io::Error::from_raw_os_error(arg.err))
+        if arg.err != 0 {
+            return Err(io::Error::from_raw_os_error(arg.err));
         }
+
+        // At EOF libuzfs returns an empty buffer without taking an inode reference.
+        let buf = Some(ReadBuf {
+            data: arg.data,
+            _token: token,
+        });
+        Ok(ReadBufWrapper { buf, runtime })
     }
 
     pub async fn write_object(
