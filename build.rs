@@ -48,6 +48,7 @@ fn main() {
         .header("src/bindings/wrapper.h")
         .allowlist_function("libuzfs_.*")
         .allowlist_function("taskq_.*")
+        .allowlist_var("UZFS_TASKQ_NO_ID")
         .allowlist_file("taskq*")
         .allowlist_var("dmu_ot.*")
         .allowlist_type("DMU_OT.*")

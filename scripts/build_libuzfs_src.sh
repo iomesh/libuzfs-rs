@@ -35,7 +35,9 @@ build_libuzfs_lib() {
     cd ${TOP_SRCDIR}
 }
 
-[ -f "${LIBUZFS}" ] && [ -f "${LIBUZFS_PC}" ] && {
+# The Rust taskq bindings and the cached C library must agree on dispatch flags.
+[ -f "${LIBUZFS}" ] && [ -f "${LIBUZFS_PC}" ] &&
+    cmp -s "${ZFS_DIR}/include/sync_ops.h" "${INSTALL_DIR}/include/libzfs/sync_ops.h" && {
     exit 0
 }
 

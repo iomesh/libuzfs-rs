@@ -422,7 +422,6 @@ impl Writer {
                 match res {
                     Ok(Ok(_)) => {
                         last_success = now;
-                        sleep(UPDATE_INTERVAL).await;
                     }
                     Err(_) => {
                         eprintln!(
@@ -438,6 +437,7 @@ impl Writer {
                         );
                     }
                 }
+                sleep(UPDATE_INTERVAL).await;
             }
         };
 

@@ -58,10 +58,9 @@ struct TimerDriver {
 }
 
 impl TimerDriver {
-    async fn handle_timer_events(&mut self) {
-        let mut events = Vec::with_capacity(256);
-        self.event_receiver.recv_many(&mut events, 256).await;
-        for event in events {
+    async fn handle_timer_events(&mut self, events: &mut Vec<TimerEvent>) {
+        self.event_receiver.recv_many(events, 256).await;
+        for event in events.drain(..) {
             match event {
                 TimerEvent::Register(timer) => assert!(self.set.insert(timer)),
                 TimerEvent::Unregister(timer) => {
@@ -72,9 +71,10 @@ impl TimerDriver {
     }
 
     async fn serve(mut self, mut timerfd: AsyncTimerFd) {
+        let mut events = Vec::with_capacity(256);
         loop {
             tokio::select! {
-                _ = self.handle_timer_events() => {},
+                _ = self.handle_timer_events(&mut events) => {},
                 _ = timerfd.wait_until_next_wakeup() => {}
             }
 
@@ -109,16 +109,8 @@ impl TimerManager {
             event_receiver,
             set: BTreeSet::new(),
         };
-        #[cfg(debug_assertions)]
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(async move { driver.serve(AsyncTimerFd::new().unwrap()).await })
-        });
-
-        #[cfg(not(debug_assertions))]
+        // The global timer must outlive the runtime that first initialized uZFS.
+        let _guard = crate::context::coroutine_c::enter_background_rt();
         tokio::spawn(driver.serve(AsyncTimerFd::new().unwrap()));
 
         Self {

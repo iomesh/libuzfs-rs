@@ -35,6 +35,95 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_pool_import_export_test() {
+    const POOLS: usize = 4;
+    const ROUNDS: usize = 3;
+
+    uzfs_env_init().await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(POOLS));
+    let mut workers = tokio::task::JoinSet::new();
+    for id in 0..POOLS {
+        let barrier = barrier.clone();
+        workers.spawn(async move {
+            let env = UzfsTestEnv::new(100 * 1024 * 1024);
+            let name = format!("parallel-pool-{id}/ds");
+            for round in 0..=ROUNDS {
+                let ds = Dataset::init(
+                    &name,
+                    env.get_dev_path(),
+                    DatasetType::Meta,
+                    4096,
+                    round != 0,
+                    None,
+                )
+                .await
+                .unwrap();
+                let mut sb = ds.get_superblock_inode_handle().await.unwrap();
+                if round > 0 {
+                    let marker = ds.get_kvattr(&sb, "marker").await.unwrap();
+                    assert_eq!(marker, format!("{id}-{}", round - 1).as_bytes());
+                }
+                if round < ROUNDS {
+                    ds.set_kvattr(
+                        &mut sb,
+                        "marker",
+                        format!("{id}-{round}").as_bytes(),
+                        KvSetOption::HighPriority as u32,
+                    )
+                    .await
+                    .unwrap();
+                }
+                ds.release_inode_handle(&mut sb).await;
+
+                // In one round, pair even pools' next import with odd pools'
+                // export. Otherwise start all exports, then all imports together.
+                let mixed = round == 1;
+                if !mixed || id % 2 == 1 {
+                    barrier.wait().await;
+                }
+                ds.close().await.unwrap();
+                if !mixed || id % 2 == 0 {
+                    barrier.wait().await;
+                }
+            }
+        });
+    }
+    while let Some(result) = workers.join_next().await {
+        result.unwrap();
+    }
+    uzfs_env_fini().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_same_pool_import_test() {
+    uzfs_env_init().await;
+    let env = UzfsTestEnv::new(100 * 1024 * 1024);
+    let open = |formatted| {
+        Dataset::init(
+            "same-pool-import/ds",
+            env.get_dev_path(),
+            DatasetType::Meta,
+            4096,
+            formatted,
+            None,
+        )
+    };
+    open(false).await.unwrap().close().await.unwrap();
+
+    // Keep the winner open until both imports have returned.
+    let winner = match tokio::join!(open(true), open(true)) {
+        (Ok(ds), Err(err)) | (Err(err), Ok(ds)) => {
+            assert_eq!(err.raw_os_error(), Some(libc::EEXIST));
+            ds
+        }
+        _ => panic!("expected exactly one successful import"),
+    };
+    winner.close().await.unwrap();
+    open(true).await.unwrap().close().await.unwrap();
+    uzfs_env_fini().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn uzfs_test() {
     let rwobj;
@@ -1477,7 +1566,7 @@ async fn uzfs_attr_test() {
                     );
                 }
             }
-            ds_cloned.delete_inode(&mut ino_hdl, inode_type).await;
+            ds_cloned.delete_inode(&mut ino_hdl, inode_type).await.unwrap();
             ds_cloned.release_inode_handle(&mut ino_hdl).await;
         }));
     }
