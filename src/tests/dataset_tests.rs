@@ -1419,6 +1419,102 @@ async fn uzfs_rangelock_test() {
     uzfs_env_fini().await;
 }
 
+async fn test_shared_inode_attrs(ds: &Arc<Dataset>) {
+    const WORKERS: usize = 5;
+    const ROUNDS: usize = 600;
+    const RESERVED: [&[u8]; 3] = [&[], &[1; 7], &[2; MAX_RESERVED_SIZE]];
+    const VALUES: [&[u8]; 4] = [&[3; 64], &[4; 8192], &[5; 6144], &[6; 512]];
+    const TEMP: &[u8] = &[7; 128];
+    const NORMAL: u32 = KvSetOption::None as u32;
+    const HIGH: u32 = KvSetOption::HighPriority as u32;
+
+    let mut inode = ds.create_inode(InodeType::DIR).await.unwrap();
+    // Leave less than 4 KiB in the 64 KiB SA nvlist. The two larger
+    // values go to ZAP, while the smaller ones fit in SA.
+    for i in 0..8 {
+        let pad: &[u8] = if i < 7 { &[0; 8192] } else { &[0; 4096] };
+        ds.set_kvattr(&mut inode, format!("pad{i}"), pad, NORMAL)
+            .await
+            .unwrap();
+    }
+    ds.set_kvattr(&mut inode, "moving", VALUES[0], HIGH)
+        .await
+        .unwrap();
+
+    // Each writer changes one attribute per round. The next round cannot
+    // start until all readers have finished checking the current one.
+    let barrier = Arc::new(tokio::sync::Barrier::new(WORKERS));
+    let mut workers = tokio::task::JoinSet::new();
+    for worker in 0..WORKERS {
+        let ds = ds.clone();
+        let barrier = barrier.clone();
+        let mut h = ds
+            .get_inode_handle(inode.ino, inode.gen, false)
+            .await
+            .unwrap();
+        workers.spawn(async move {
+            for round in 1..=ROUNDS {
+                let reserved = RESERVED[round % RESERVED.len()];
+                let value = VALUES[round % VALUES.len()];
+                barrier.wait().await;
+                match worker {
+                    0 => {
+                        ds.set_attr(&mut h, reserved).await.unwrap();
+                    }
+                    1 => {
+                        ds.set_kvattr(&mut h, "moving", value, HIGH).await.unwrap();
+                    }
+                    2 if round % 2 == 1 => {
+                        ds.set_kvattr(&mut h, "temp", TEMP, NORMAL).await.unwrap();
+                    }
+                    2 => {
+                        ds.remove_kvattr(&mut h, "temp").await.unwrap();
+                    }
+                    _ => {
+                        let attr = ds.get_attr(&h).await.unwrap();
+                        assert_eq!(attr.gen, h.gen);
+                        assert!(
+                            attr.reserved == reserved
+                                || attr.reserved == RESERVED[(round - 1) % RESERVED.len()],
+                            "round {round}: invalid reserved data, length {}",
+                            attr.reserved.len()
+                        );
+                        let kv = ds.get_kvattr(&h, "moving").await.unwrap();
+                        assert!(
+                            kv == value || kv == VALUES[(round - 1) % VALUES.len()],
+                            "round {round}: invalid moving value, length {}",
+                            kv.len()
+                        );
+                        match ds.get_kvattr(&h, "temp").await {
+                            Ok(v) => assert_eq!(v, TEMP),
+                            Err(e) => assert_eq!(e.kind(), ErrorKind::NotFound),
+                        }
+                    }
+                }
+            }
+            ds.release_inode_handle(&mut h).await;
+        });
+    }
+    while let Some(result) = workers.join_next().await {
+        result.unwrap();
+    }
+
+    assert_eq!(
+        ds.get_attr(&inode).await.unwrap().reserved,
+        RESERVED[ROUNDS % RESERVED.len()]
+    );
+    assert_eq!(
+        ds.get_kvattr(&inode, "moving").await.unwrap(),
+        VALUES[ROUNDS % VALUES.len()]
+    );
+    assert_eq!(
+        ds.get_kvattr(&inode, "temp").await.unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+    ds.delete_inode(&mut inode, InodeType::DIR).await.unwrap();
+    ds.release_inode_handle(&mut inode).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn uzfs_attr_test() {
     let dsname = "uzfs_attr_test/ds";
@@ -1437,6 +1533,8 @@ async fn uzfs_attr_test() {
         .await
         .unwrap(),
     );
+
+    test_shared_inode_attrs(&ds).await;
 
     let mut ino_hdl = ds.create_inode(InodeType::DIR).await.unwrap();
     let value = vec![1; 512];
