@@ -129,6 +129,20 @@ pub unsafe extern "C" fn co_rwlock_try_read(rwlock: *mut RwLock) -> i32 {
 }
 
 #[allow(clippy::missing_safety_doc)]
+pub unsafe extern "C" fn co_rwlock_try_upgrade(rwlock: *mut RwLock) -> i32 {
+    if (*rwlock).try_upgrade() {
+        0
+    } else {
+        libc::EBUSY
+    }
+}
+
+#[allow(clippy::missing_safety_doc)]
+pub unsafe extern "C" fn co_rwlock_downgrade(rwlock: *mut RwLock) {
+    (*rwlock).downgrade();
+}
+
+#[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn co_rw_unlock(rwlock: *mut RwLock) {
     (*rwlock).unlock();
 }

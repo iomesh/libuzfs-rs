@@ -111,6 +111,8 @@ pub(crate) unsafe fn set_libuzfs_ops(log_func: Option<unsafe extern "C" fn(*cons
         co_rw_lock_try_read: Some(co_rwlock_try_read),
         co_rw_lock_try_write: Some(co_rwlock_try_write),
         co_rw_lock_exit: Some(co_rw_unlock),
+        co_rw_lock_try_upgrade: Some(co_rwlock_try_upgrade),
+        co_rw_lock_downgrade: Some(co_rwlock_downgrade),
     };
 
     let aio_ops = aio_ops {

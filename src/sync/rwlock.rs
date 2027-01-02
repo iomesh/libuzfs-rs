@@ -80,7 +80,7 @@ impl RwLock {
         self.state
             .value()
             .fetch_update(Acquire, Relaxed, |s| {
-                is_read_lockable(s).then_some(s + READ_LOCKED)
+                is_read_lockable(s).then(|| s + READ_LOCKED)
             })
             .is_ok()
     }
@@ -186,13 +186,53 @@ impl RwLock {
             .state
             .value()
             .fetch_update(Acquire, Relaxed, |s| {
-                is_unlocked(s).then_some(s + WRITE_LOCKED)
+                is_unlocked(s).then_some(s | WRITE_LOCKED)
             })
             .is_ok();
         if res {
             self.owner = CoroutineFuture::tls_coroutine().id;
         }
         res
+    }
+
+    /// # Safety
+    /// The caller must hold a read lock. Failure leaves that lock intact.
+    #[inline]
+    pub unsafe fn try_upgrade(&mut self) -> bool {
+        // Match the entire word so we never bypass a queued writer.
+        if self
+            .state
+            .value()
+            .compare_exchange(READ_LOCKED, WRITE_LOCKED, Acquire, Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        self.owner = CoroutineFuture::tls_coroutine().id;
+        true
+    }
+
+    /// # Safety
+    /// The caller must hold the write lock.
+    #[inline]
+    pub unsafe fn downgrade(&mut self) {
+        debug_assert!(self.write_held());
+        self.owner = 0;
+        // Publish writes without passing through an unlocked state. Leave
+        // both queues intact if a writer is waiting. The last reader will
+        // then wake a writer through the normal read_unlock path.
+        let prev = self
+            .state
+            .value()
+            .fetch_update(Release, Relaxed, |s| {
+                debug_assert!(is_write_locked(s));
+                let waiting = if has_writers_waiting(s) { s & !MASK } else { 0 };
+                Some(READ_LOCKED | waiting)
+            })
+            .unwrap();
+        if has_readers_waiting(prev) && !has_writers_waiting(prev) {
+            self.state.wake_all();
+        }
     }
 
     #[inline]

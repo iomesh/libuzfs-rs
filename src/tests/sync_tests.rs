@@ -1,6 +1,6 @@
 use crate::bindings::sys::*;
 use crate::context::coroutine::CoroutineFuture;
-use crate::context::coroutine_c::co_sleep;
+use crate::context::coroutine_c::{co_sched_yield, co_sleep};
 use crate::sync::sync_c::{
     co_cond_broadcast, co_cond_destroy, co_cond_wait, co_mutex_destroy, co_mutex_lock,
     co_mutex_unlock, co_rw_lock_read, co_rw_lock_write, co_rw_unlock,
@@ -8,6 +8,7 @@ use crate::sync::sync_c::{
 use libc::c_void;
 use rand::Rng;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tokio_test::{assert_pending, assert_ready, task};
 
 struct LockedValue {
     lock: Mutex,
@@ -89,6 +90,101 @@ async fn rwlock_test() {
         }
         assert_eq!(value.value, concurrency as i32);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rwlock_upgrade_downgrade_test() {
+    // Go through the C entry points to check callback registration and
+    // the conversion between EBUSY and ZFS's boolean return value.
+    extern "C" {
+        fn rw_tryupgrade(lock: *mut RwLock) -> i32;
+        fn rw_downgrade(lock: *mut RwLock);
+    }
+
+    struct Case {
+        lock: RwLock,
+        queue_writer: bool,
+    }
+
+    unsafe extern "C" fn owner(arg: *mut c_void) {
+        let case = arg.cast::<Case>();
+        let lock = std::ptr::addr_of_mut!((*case).lock);
+        co_rw_lock_read(lock);
+        assert_eq!(rw_tryupgrade(lock), 0);
+        co_sched_yield();
+
+        // The other reader has left. We still hold our original read lock.
+        assert_eq!(rw_tryupgrade(lock), 1);
+        assert!((*lock).write_held());
+        co_sched_yield();
+
+        rw_downgrade(lock);
+        assert!(!(*lock).write_held());
+        assert!((*lock).read_held());
+        if (*case).queue_writer {
+            assert_eq!(rw_tryupgrade(lock), 0);
+        }
+        co_sched_yield();
+        co_rw_unlock(lock);
+    }
+
+    unsafe extern "C" fn reader(arg: *mut c_void) {
+        co_rw_lock_read(arg.cast());
+        co_rw_unlock(arg.cast());
+    }
+
+    unsafe extern "C" fn writer(arg: *mut c_void) {
+        co_rw_lock_write(arg.cast());
+        co_rw_unlock(arg.cast());
+    }
+
+    crate::uzfs_env_init().await;
+    for queue_writer in [false, true] {
+        let mut case = Case {
+            lock: RwLock::new(),
+            queue_writer,
+        };
+        let mut holder = task::spawn(CoroutineFuture::new(
+            owner,
+            std::ptr::addr_of_mut!(case) as usize,
+        ));
+        let arg = std::ptr::addr_of_mut!(case.lock) as usize;
+        case.lock.read();
+        assert_pending!(holder.poll());
+        unsafe { case.lock.unlock() };
+        assert_pending!(holder.poll());
+
+        // Poll explicitly to put both readers to sleep before downgrading.
+        let mut readers = [(); 2].map(|_| task::spawn(CoroutineFuture::new(reader, arg)));
+        for r in &mut readers {
+            assert_pending!(r.poll());
+        }
+        let mut queued = queue_writer.then(|| task::spawn(CoroutineFuture::new(writer, arg)));
+        if let Some(w) = &mut queued {
+            assert_pending!(w.poll());
+            assert!(!case.lock.try_read());
+            assert!(!case.lock.try_write());
+        }
+        assert_pending!(holder.poll());
+        if let Some(w) = &mut queued {
+            assert!(!w.is_woken());
+            assert!(readers.iter().all(|r| !r.is_woken()));
+            assert_ready!(holder.poll());
+            assert!(w.is_woken());
+            assert_ready!(w.poll());
+        }
+        for r in &mut readers {
+            assert!(r.is_woken());
+            assert_ready!(r.poll());
+        }
+        if !queue_writer {
+            assert!(case.lock.read_held());
+            assert_ready!(holder.poll());
+        }
+        assert!(!case.lock.read_held());
+        unsafe { case.lock.destroy() };
+    }
+    crate::uzfs_env_fini().await;
 }
 
 struct BlockQueue {
