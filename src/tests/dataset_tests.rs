@@ -24,7 +24,7 @@ use rand::rngs::StdRng;
 use rand::thread_rng;
 use rand::Rng;
 use rand::SeedableRng;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
 use std::io::ErrorKind;
 use std::process::abort;
@@ -1419,6 +1419,107 @@ async fn uzfs_rangelock_test() {
     uzfs_env_fini().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uzfs_attr_spill_test() {
+    uzfs_env_init().await;
+    test_attr_spill(DatasetType::Meta).await;
+    test_attr_spill(DatasetType::Data).await;
+    uzfs_env_fini().await;
+}
+
+async fn test_attr_spill(kind: DatasetType) {
+    // Values for single-character keys cost 44 bytes of XDR overhead.
+    // Meta: 832 = 16 header + 8 gen + 184 reserved + 24 empty HP + 600 normal.
+    // Data: 320 = 16 header + 32 fixed attrs + 192 HP + 80 normal.
+    let (name, pad_len, limit, is_data) = match kind {
+        DatasetType::Meta => ("attr-meta/ds", 556, 184, false),
+        DatasetType::Data => ("attr-data/ds", 36, 148, true),
+    };
+    let env = UzfsTestEnv::new(100 << 20);
+    let open = |import| {
+        let kind = if is_data {
+            DatasetType::Data
+        } else {
+            DatasetType::Meta
+        };
+        Dataset::init(name, env.get_dev_path(), kind, 4096, import, None)
+    };
+    let mut ds = open(false).await.unwrap();
+    let mut inode = if is_data {
+        let (objs, gen) = ds.create_objects(1).await.unwrap();
+        ds.get_inode_handle(objs[0], gen, true).await.unwrap()
+    } else {
+        ds.create_inode(InodeType::FILE).await.unwrap()
+    };
+    let (ino, gen) = (inode.ino, inode.gen);
+    let pad = vec![0xa5; pad_len];
+    ds.set_kvattr(&mut inode, "a", &pad, KvSetOption::None as u32)
+        .await
+        .unwrap();
+    ds.wait_synced().await;
+    let inline_blocks = if is_data { 1 } else { 2 };
+    // In a debug build, dirtying a spill block without its transaction
+    // hold also trips dmu_tx_dirty_buf(). Exercise both first spills.
+    let sizes = [
+        limit - 8,
+        limit - 1,
+        limit,
+        limit + 1,
+        limit + 1,
+        limit + 8,
+        limit,
+        if is_data { 1 } else { 0 },
+        limit + 1,
+    ];
+    let mut spilled = false;
+    for (step, len) in sizes.into_iter().enumerate() {
+        let value = vec![step as u8 + 1; len];
+        if is_data {
+            ds.set_kvattr(&mut inode, "b", &value, KvSetOption::HighPriority as u32)
+                .await
+                .unwrap();
+        } else {
+            ds.set_attr(&mut inode, &value).await.unwrap();
+        }
+        ds.wait_synced().await;
+
+        // Reimport after first spill, shrink, and spill again. This also
+        // exercises updates to an existing spill with a fresh SA handle.
+        if spilled != (len > limit) {
+            spilled = len > limit;
+            ds.release_inode_handle(&mut inode).await;
+            ds.close().await.unwrap();
+            ds = open(true).await.unwrap();
+            inode = ds.get_inode_handle(ino, gen, is_data).await.unwrap();
+        }
+        let (blocks, stored_gen) = if is_data {
+            let attr = ds.get_object_attr(&inode).await.unwrap();
+            assert_eq!(attr.size, 0);
+            assert_eq!(ds.get_kvattr(&inode, "b").await.unwrap(), value);
+            (attr.blocks, attr.gen)
+        } else {
+            let attr = ds.get_attr(&inode).await.unwrap();
+            assert_eq!(attr.reserved, value);
+            (attr.blocks, attr.gen)
+        };
+        assert_eq!(stored_gen, gen);
+        assert_eq!(ds.get_kvattr(&inode, "a").await.unwrap(), pad);
+        if len > limit {
+            assert!(
+                blocks > inline_blocks,
+                "{name} step {step}, len {len}: missing spill"
+            );
+        } else {
+            assert_eq!(
+                blocks, inline_blocks,
+                "{name} step {step}, len {len}: unexpected spill"
+            );
+        }
+    }
+    ds.release_inode_handle(&mut inode).await;
+    ds.close().await.unwrap();
+}
+
 async fn test_shared_inode_attrs(ds: &Arc<Dataset>) {
     const WORKERS: usize = 5;
     const ROUNDS: usize = 600;
@@ -1491,6 +1592,32 @@ async fn test_shared_inode_attrs(ds: &Arc<Dataset>) {
                         }
                     }
                 }
+
+                // Once all writes finish, the previous round's values are
+                // no longer valid. The next round waits for these checks.
+                barrier.wait().await;
+                if worker == 3 {
+                    assert_eq!(
+                        ds.get_attr(&h).await.unwrap().reserved,
+                        reserved,
+                        "round {round}"
+                    );
+                    assert_eq!(
+                        ds.get_kvattr(&h, "moving").await.unwrap(),
+                        value,
+                        "round {round}"
+                    );
+                    let temp = ds.get_kvattr(&h, "temp").await;
+                    if round % 2 == 1 {
+                        assert_eq!(temp.unwrap(), TEMP, "round {round}");
+                    } else {
+                        assert_eq!(
+                            temp.unwrap_err().kind(),
+                            ErrorKind::NotFound,
+                            "round {round}"
+                        );
+                    }
+                }
             }
             ds.release_inode_handle(&mut h).await;
         });
@@ -1536,49 +1663,39 @@ async fn uzfs_attr_test() {
 
     test_shared_inode_attrs(&ds).await;
 
-    let mut ino_hdl = ds.create_inode(InodeType::DIR).await.unwrap();
-    let value = vec![1; 512];
-    ds.set_kvattr(&mut ino_hdl, "name1", &value, KvSetOption::None as u32)
-        .await
-        .unwrap();
-    ds.set_kvattr(
-        &mut ino_hdl,
-        "name2",
-        &value,
-        KvSetOption::HighPriority as u32,
-    )
-    .await
-    .unwrap();
-    ds.release_inode_handle(&mut ino_hdl).await;
+    // In the first case the HP write causes the spill. In the second
+    // case the normal value has already spilled before the HP write.
+    for len in [512, 1024] {
+        let mut inode = ds.create_inode(InodeType::DIR).await.unwrap();
+        let normal = vec![1; len];
+        let high = [2; 512];
+        ds.set_kvattr(&mut inode, "name1", &normal, KvSetOption::None as u32)
+            .await
+            .unwrap();
+        ds.set_kvattr(&mut inode, "name2", &high, KvSetOption::HighPriority as u32)
+            .await
+            .unwrap();
+        assert_eq!(ds.get_kvattr(&inode, "name1").await.unwrap(), normal);
+        assert_eq!(ds.get_kvattr(&inode, "name2").await.unwrap(), high);
+        ds.remove_kvattr(&mut inode, "name1").await.unwrap();
+        assert_eq!(
+            ds.get_kvattr(&inode, "name1").await.unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(ds.get_kvattr(&inode, "name2").await.unwrap(), high);
+        assert_eq!(ds.list_kvattrs(&inode).await.unwrap(), ["name2"]);
+        ds.delete_inode(&mut inode, InodeType::DIR).await.unwrap();
+        ds.release_inode_handle(&mut inode).await;
+    }
 
-    let mut ino_hdl = ds.create_inode(InodeType::DIR).await.unwrap();
-    ds.set_kvattr(
-        &mut ino_hdl,
-        "name1",
-        &vec![1; 1024],
-        KvSetOption::None as u32,
-    )
-    .await
-    .unwrap();
-    ds.set_kvattr(
-        &mut ino_hdl,
-        "name2",
-        &vec![1; 512],
-        KvSetOption::HighPriority as u32,
-    )
-    .await
-    .unwrap();
-    ds.release_inode_handle(&mut ino_hdl).await;
-
-    let ntests = 16;
-    let nloops = 50;
-    let max_key_size = 256;
-    let max_value_size = 1024;
     let mut handles = Vec::new();
-    for _ in 0..ntests {
+    for worker in 0..16 {
         let ds_cloned = ds.clone();
         handles.push(tokio::spawn(async move {
-            let inode_type = if rand::thread_rng().gen_bool(0.5) {
+            // Ordered keys make the sequence of updates reproducible per worker.
+            let mut rng = StdRng::seed_from_u64(worker);
+            let mut kvs = BTreeMap::<String, Vec<u8>>::new();
+            let inode_type = if worker % 2 == 0 {
                 InodeType::DIR
             } else {
                 InodeType::FILE
@@ -1591,49 +1708,53 @@ async fn uzfs_attr_test() {
                 .reserved
                 .is_empty());
 
-            let mut kvs: HashMap<String, Vec<u8>> = HashMap::new();
-
-            for _ in 0..nloops {
-                let mut reserved: Vec<u8> = Vec::new();
-                {
-                    let mut rng = rand::thread_rng();
-                    reserved.resize_with(MAX_RESERVED_SIZE, || rng.gen());
-                }
+            for round in 0..50 {
+                let size = match round % 5 {
+                    0 => MAX_RESERVED_SIZE,
+                    1 => 0,
+                    _ => rng.gen_range(1..MAX_RESERVED_SIZE),
+                };
+                let mut reserved = vec![0; size];
+                rng.fill(reserved.as_mut_slice());
                 ds_cloned.set_attr(&mut ino_hdl, &reserved).await.unwrap();
+                assert_eq!(
+                    ds_cloned.get_attr(&ino_hdl).await.unwrap().reserved,
+                    reserved
+                );
 
-                let nkvs = 10;
-                for _ in 0..nkvs {
-                    let new_key;
-                    let key = {
-                        let mut rng = rand::thread_rng();
-                        new_key = rng.gen_bool(0.3) || kvs.is_empty();
-                        if new_key {
-                            let key_size = rng.gen_range(1..max_key_size);
-                            rng.sample_iter(&Alphanumeric)
-                                .take(key_size)
-                                .map(char::from)
-                                .collect()
-                        } else {
-                            let key_idx = rng.gen_range(0..kvs.len());
-                            kvs.iter().nth(key_idx).unwrap().0.to_owned()
-                        }
+                for _ in 0..10 {
+                    let new_key = kvs.is_empty() || rng.gen_bool(0.3);
+                    let key = if new_key {
+                        let key_size = rng.gen_range(1..256);
+                        (&mut rng)
+                            .sample_iter(&Alphanumeric)
+                            .take(key_size)
+                            .map(char::from)
+                            .collect()
+                    } else {
+                        let index = rng.gen_range(0..kvs.len());
+                        kvs.keys().nth(index).unwrap().clone()
                     };
 
-                    let value = {
-                        let mut rng = rand::thread_rng();
-                        if new_key || rng.gen_bool(0.8) {
-                            let value_size = rng.gen_range(1..max_value_size);
-                            let mut value: Vec<u8> = Vec::new();
-                            value.resize_with(value_size, || rng.gen());
-                            value
-                        } else {
-                            Vec::new()
-                        }
+                    let value = if new_key || rng.gen_bool(0.8) {
+                        let mut value = vec![0; rng.gen_range(1..1024)];
+                        rng.fill(value.as_mut_slice());
+                        value
+                    } else {
+                        Vec::new()
                     };
 
                     if value.is_empty() {
                         ds_cloned.remove_kvattr(&mut ino_hdl, &key).await.unwrap();
                         kvs.remove(&key).unwrap();
+                        assert_eq!(
+                            ds_cloned
+                                .get_kvattr(&ino_hdl, &key)
+                                .await
+                                .unwrap_err()
+                                .kind(),
+                            ErrorKind::NotFound
+                        );
                     } else {
                         ds_cloned
                             .set_kvattr(
@@ -1649,9 +1770,11 @@ async fn uzfs_attr_test() {
 
                     let mut stored_keys = ds_cloned.list_kvattrs(&ino_hdl).await.unwrap();
                     stored_keys.sort();
-                    let mut keys: Vec<String> = kvs.keys().map(|k| k.to_owned()).collect();
-                    keys.sort();
-                    assert_eq!(keys, stored_keys);
+                    assert_eq!(
+                        kvs.keys().collect::<Vec<_>>(),
+                        stored_keys.iter().collect::<Vec<_>>(),
+                        "worker {worker}, round {round}"
+                    );
 
                     for (k, v) in &kvs {
                         let value = ds_cloned.get_kvattr(&ino_hdl, k).await.unwrap();
@@ -1664,7 +1787,10 @@ async fn uzfs_attr_test() {
                     );
                 }
             }
-            ds_cloned.delete_inode(&mut ino_hdl, inode_type).await.unwrap();
+            ds_cloned
+                .delete_inode(&mut ino_hdl, inode_type)
+                .await
+                .unwrap();
             ds_cloned.release_inode_handle(&mut ino_hdl).await;
         }));
     }
@@ -2025,6 +2151,38 @@ async fn uzfs_write_read_test() {
     }
 
     ds.close().await.unwrap();
+
+    // Exercise a partial first block, a full batch and a short final
+    // batch across the 64 MiB boundary, with an unaligned iovec split.
+    let offset = (64 << 20) - (512 << 10) - 123;
+    let mut payload = vec![0u8; (2 << 20) + 246];
+    StdRng::seed_from_u64(42).fill(payload.as_mut_slice());
+    let (first, second) = payload.split_at(123_456);
+    let size = payload.len() as u64;
+    for blksize in [512, 4096, 64 << 10, 256 << 10] {
+        let ds = Dataset::init(
+            dsname,
+            uzfs_test_env.get_dev_path(),
+            DatasetType::Data,
+            blksize,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        let obj = ds.create_objects(1).await.unwrap().0[0];
+        let mut hdl = ds.get_inode_handle(obj, u64::MAX, true).await.unwrap();
+        ds.write_object(&hdl, offset, true, vec![first, second])
+            .await
+            .unwrap();
+        ds.wait_synced().await;
+        let attr = ds.get_object_attr(&hdl).await.unwrap();
+        assert_eq!(attr.blksize, blksize);
+        assert_eq!(attr.size, offset + size);
+        assert_eq!(ds.read_object(&hdl, offset, size).await.unwrap(), payload);
+        ds.release_inode_handle(&mut hdl).await;
+        ds.close().await.unwrap();
+    }
     uzfs_env_fini().await;
 }
 
